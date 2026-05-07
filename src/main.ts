@@ -1,73 +1,96 @@
-import {App, Editor, MarkdownView, Modal, Notice, Plugin} from 'obsidian';
+import {Plugin, TFile, Notice, Modal, Setting, App} from 'obsidian';
 import {DEFAULT_SETTINGS, MyPluginSettings, SampleSettingTab} from "./settings";
 
-// Remember to rename these classes and interfaces!
-
-export default class MyPlugin extends Plugin {
+export default class QuickAddMetadataPlugin extends Plugin {
 	settings: MyPluginSettings;
 
 	async onload() {
 		await this.loadSettings();
-
-		// This creates an icon in the left ribbon.
-		this.addRibbonIcon('dice', 'Sample', (evt: MouseEvent) => {
-			// Called when the user clicks the icon.
-			new Notice('This is a notice!');
-		});
-
-		// This adds a status bar item to the bottom of the app. Does not work on mobile apps.
-		const statusBarItemEl = this.addStatusBarItem();
-		statusBarItemEl.setText('Status bar text');
-
-		// This adds a simple command that can be triggered anywhere
-		this.addCommand({
-			id: 'open-modal-simple',
-			name: 'Open modal (simple)',
-			callback: () => {
-				new SampleModal(this.app).open();
-			}
-		});
-		// This adds an editor command that can perform some operation on the current editor instance
-		this.addCommand({
-			id: 'replace-selected',
-			name: 'Replace selected content',
-			editorCallback: (editor: Editor, view: MarkdownView) => {
-				editor.replaceSelection('Sample editor command');
-			}
-		});
-		// This adds a complex command that can check whether the current state of the app allows execution of the command
-		this.addCommand({
-			id: 'open-modal-complex',
-			name: 'Open modal (complex)',
-			checkCallback: (checking: boolean) => {
-				// Conditions to check
-				const markdownView = this.app.workspace.getActiveViewOfType(MarkdownView);
-				if (markdownView) {
-					// If checking is true, we're simply "checking" if the command can be run.
-					// If checking is false, then we want to actually perform the operation.
-					if (!checking) {
-						new SampleModal(this.app).open();
-					}
-
-					// This command will only show up in Command Palette when the check function returns true
-					return true;
-				}
-				return false;
-			}
-		});
-
-		// This adds a settings tab so the user can configure various aspects of the plugin
 		this.addSettingTab(new SampleSettingTab(this.app, this));
+		this.registerPresets();
+		this.registerContextMenu();
+	}
 
-		// If the plugin hooks up any global DOM events (on parts of the app that doesn't belong to this plugin)
-		// Using this function will automatically remove the event listener when this plugin is disabled.
-		this.registerDomEvent(document, 'click', (evt: MouseEvent) => {
-			new Notice("Click");
-		});
+	registerContextMenu() {
+		this.registerEvent(
+			this.app.workspace.on('file-menu', (menu, file) => {
+				if (file instanceof TFile && file.extension === 'md') {
+					for (const preset of this.settings.presets) {
+						if (preset.commandName && preset.fieldName) {
+							menu.addItem((item) => {
+								item
+									.setTitle("Add Metadata: " +preset.commandName)
+									.setIcon('plus-circle')
+									.onClick(() => {
+										this.addMetadata(file, preset.fieldName, preset.fieldValue);
+									});
+							});
+						}
+					}
+				}
+			})
+		);
+	}
 
-		// When registering intervals, this function will automatically clear the interval when the plugin is disabled.
-		this.registerInterval(window.setInterval(() => console.log('setInterval'), 5 * 60 * 1000));
+	registerPresets() {
+		for (const preset of this.settings.presets) {
+			if (preset.commandName && preset.fieldName) {
+				this.addCommand({
+					id: `quick-add-${preset.id}`,
+					name: preset.commandName,
+					checkCallback: (checking: boolean) => {
+						const activeFile = this.app.workspace.getActiveFile();
+						if (activeFile) {
+							if (!checking) {
+								this.addMetadata(activeFile, preset.fieldName, preset.fieldValue);
+							}
+							return true;
+						}
+						return false;
+					}
+				});
+			}
+		}
+	}
 
+	async addMetadata(file: TFile, fieldName: string, fieldValue: string) {
+		const cache = this.app.metadataCache.getFileCache(file);
+		const frontmatter = cache?.frontmatter;
+		
+		const fieldExists = frontmatter && frontmatter[fieldName] !== undefined;
+
+		if (fieldExists) {
+			if (!this.settings.overwriteExisting) {
+				new Notice(`Skipping. Field ${fieldName} already exists in ${file.basename}.`);
+				return;
+			}
+
+			if (this.settings.askBeforeOverwrite) {
+				new OverwriteModal(this.app, file.basename, fieldName, fieldValue, async (action) => {
+					if (action === 'cancel') return;
+					if (action === 'proceed-dont-ask') {
+						this.settings.askBeforeOverwrite = false;
+						await this.saveSettings();
+					}
+					await this.doAddMetadata(file, fieldName, fieldValue);
+				}).open();
+				return;
+			}
+		}
+
+		await this.doAddMetadata(file, fieldName, fieldValue);
+	}
+
+	async doAddMetadata(file: TFile, fieldName: string, fieldValue: string) {
+		try {
+			await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
+				frontmatter[fieldName] = fieldValue;
+			});
+			new Notice(`Added ${fieldName}: ${fieldValue} to ${file.basename}`);
+		} catch (e) {
+			console.error("Error modifying frontmatter", e);
+			new Notice("Failed to modify frontmatter");
+		}
 	}
 
 	onunload() {
@@ -75,6 +98,9 @@ export default class MyPlugin extends Plugin {
 
 	async loadSettings() {
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData() as Partial<MyPluginSettings>);
+		if (!this.settings.presets) {
+			this.settings.presets = [];
+		}
 	}
 
 	async saveSettings() {
@@ -82,14 +108,46 @@ export default class MyPlugin extends Plugin {
 	}
 }
 
-class SampleModal extends Modal {
-	constructor(app: App) {
+class OverwriteModal extends Modal {
+	fileName: string;
+	fieldName: string;
+	fieldValue: string;
+	onChoose: (action: 'proceed' | 'proceed-dont-ask' | 'cancel') => void;
+
+	constructor(app: App, fileName: string, fieldName: string, fieldValue: string, onChoose: (action: 'proceed' | 'proceed-dont-ask' | 'cancel') => void) {
 		super(app);
+		this.fileName = fileName;
+		this.fieldName = fieldName;
+		this.fieldValue = fieldValue;
+		this.onChoose = onChoose;
 	}
 
 	onOpen() {
-		let {contentEl} = this;
-		contentEl.setText('Woah!');
+		const {contentEl} = this;
+		contentEl.empty();
+		contentEl.createEl("h2", {text: "Overwrite Metadata?"});
+		contentEl.createEl("p", {text: `The field "${this.fieldName}" already exists in ${this.fileName}. Do you want to overwrite it with "${this.fieldValue}"?`});
+
+		new Setting(contentEl)
+			.addButton(btn => btn
+				.setButtonText("Proceed")
+				.setCta()
+				.onClick(() => {
+					this.close();
+					this.onChoose('proceed');
+				}))
+			.addButton(btn => btn
+				.setButtonText("Proceed (Don't Ask again)")
+				.onClick(() => {
+					this.close();
+					this.onChoose('proceed-dont-ask');
+				}))
+			.addButton(btn => btn
+				.setButtonText("Cancel")
+				.onClick(() => {
+					this.close();
+					this.onChoose('cancel');
+				}));
 	}
 
 	onClose() {
