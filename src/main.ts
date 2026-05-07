@@ -61,7 +61,9 @@ export default class QuickAddMetadataPlugin extends Plugin {
 
 		if (fieldExists) {
 			if (!this.settings.overwriteExisting) {
-				new Notice(`Skipping. Field ${fieldName} already exists in ${file.basename}.`);
+				const frag = new DocumentFragment();
+				frag.createSpan({ text: `Skipping. Field ${fieldName} already exists in ${file.basename}.`, attr: { style: 'color: var(--text-error);' } });
+				new Notice(frag);
 				return;
 			}
 
